@@ -471,12 +471,12 @@ nic:
 nic:
   params: '{"ip":"{{device "dra.net/ipv4"}}"}'
   entries: [{}]
-`, `missing device attribute`},
+`, `template execution failed`},
 		{"missing template value", `
 nic:
   params: '{"gateway":"{{.Gateway}}"}'
   entries: [{}]
-`, `Gateway`},
+`, `template execution failed`},
 		{"invalid JSON", `
 nic:
   params: '{"mtu":invalid}'
@@ -487,7 +487,7 @@ nic:
   optional: true
   params: '{"mtu":{{device "dra.net/mtu"}}}'
   entries: [{}]
-`, `missing device attribute`},
+`, `template execution failed`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, err := NewDeviceParamsResolver(writeParamsFile(t, tt.config), "node", nil)

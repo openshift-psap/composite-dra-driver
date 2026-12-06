@@ -164,7 +164,9 @@ func (r *DeviceParamsResolver) ResolveForDevice(
 
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, td); err != nil {
-		return nil, fmt.Errorf("source %q: execute parameter template: %w", sourceName, err)
+		// text/template errors can embed configured values (for example, a
+		// string passed to range). This error reaches logs and claim Events.
+		return nil, fmt.Errorf("source %q: parameter template execution failed", sourceName)
 	}
 
 	if !json.Valid(buf.Bytes()) {

@@ -4,6 +4,7 @@
 package shadow
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,8 +14,10 @@ import (
 	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	resourceclient "k8s.io/client-go/kubernetes/typed/resource/v1"
 	"k8s.io/klog/v2"
 
@@ -182,7 +185,7 @@ func (m *ClaimManager) Get(
 	}
 	if opaqueConfig != nil {
 		var want interface{}
-		if err := json.Unmarshal(opaqueConfig, &want); err != nil {
+		if err := decodeParameters(opaqueConfig, &want); err != nil {
 			return info, fmt.Errorf("invalid expected parameters for shadow claim %s", shadowName)
 		}
 		if existing.Status.Allocation != nil {
@@ -192,7 +195,7 @@ func (m *ClaimManager) Get(
 					continue
 				}
 				var got interface{}
-				if json.Unmarshal(cfg.Opaque.Parameters.Raw, &got) == nil && reflect.DeepEqual(got, want) {
+				if decodeParameters(cfg.Opaque.Parameters.Raw, &got) == nil && reflect.DeepEqual(got, want) {
 					return info, nil
 				}
 			}
@@ -200,6 +203,31 @@ func (m *ClaimManager) Get(
 		return info, fmt.Errorf("existing shadow claim %s lacks matching required parameters; cleanup and retry required", shadowName)
 	}
 	return info, nil
+}
+
+func decodeParameters(data []byte, value *interface{}) error {
+	// Valid rejects trailing data, which Decoder.Decode alone would accept.
+	if !json.Valid(data) {
+		return fmt.Errorf("invalid parameter JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(value)
+}
+
+// DeleteShadow deletes only the recorded object, never a same-name replacement.
+func (m *ClaimManager) DeleteShadow(ctx context.Context, info *ShadowClaimInfo) error {
+	if info.UID == "" {
+		return fmt.Errorf("refusing to delete shadow claim %s/%s without UID", info.Namespace, info.Name)
+	}
+	uid := types.UID(info.UID)
+	err := m.client.ResourceClaims(info.Namespace).Delete(ctx, info.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete shadow claim %s/%s (UID %s): %w", info.Namespace, info.Name, info.UID, err)
+	}
+	return nil
 }
 
 // Delete removes a shadow ResourceClaim.

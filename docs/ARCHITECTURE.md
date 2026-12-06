@@ -184,6 +184,15 @@ the resolved configuration. Owned shadows with missing or stale parameters are
 unprepared and cleaned up, and preparation returns an error for retry rather
 than delegating a device-only prepare.
 
+Failed-prepare cleanup records the shadow UIDs and a pending-cleanup marker in
+the state store before attempting unprepare. An unprepare failure leaves the
+shadow claim intact and returns an error. Subsequent prepare or unprepare calls,
+including after a driver restart, retry those recorded UIDs before proceeding.
+Cleanup deletion uses a UID precondition so a same-name replacement cannot be
+deleted. JSON comparison preserves number literals rather than rounding large
+integers through floating point. Template execution errors report the source and
+failure class without exposing configured values in logs, Events, or responses.
+
 Resolution chain:
 
 1. Match device attributes against entries (prefix/exact matchers on attribute values)

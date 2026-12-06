@@ -5,10 +5,13 @@ package plugin
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +20,10 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
@@ -29,6 +34,9 @@ import (
 
 type testDriver struct {
 	drapbv1.UnimplementedDRAPluginServer
+	mu               sync.Mutex
+	failUnprepareUID string
+	unprepareUIDs    []string
 }
 
 func (*testDriver) NodePrepareResources(_ context.Context, req *drapbv1.NodePrepareResourcesRequest) (*drapbv1.NodePrepareResourcesResponse, error) {
@@ -39,15 +47,21 @@ func (*testDriver) NodePrepareResources(_ context.Context, req *drapbv1.NodePrep
 	return resp, nil
 }
 
-func (*testDriver) NodeUnprepareResources(_ context.Context, req *drapbv1.NodeUnprepareResourcesRequest) (*drapbv1.NodeUnprepareResourcesResponse, error) {
+func (d *testDriver) NodeUnprepareResources(_ context.Context, req *drapbv1.NodeUnprepareResourcesRequest) (*drapbv1.NodeUnprepareResourcesResponse, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	resp := &drapbv1.NodeUnprepareResourcesResponse{Claims: map[string]*drapbv1.NodeUnprepareResourceResponse{}}
 	for _, claim := range req.Claims {
 		resp.Claims[claim.Uid] = &drapbv1.NodeUnprepareResourceResponse{}
+		d.unprepareUIDs = append(d.unprepareUIDs, claim.Uid)
+		if claim.Uid == d.failUnprepareUID {
+			resp.Claims[claim.Uid].Error = "injected unprepare failure"
+		}
 	}
 	return resp, nil
 }
 
-func newPrepareFixture(t *testing.T, params string) (*CompositePlugin, *fake.Clientset, *resourceapi.ResourceClaim) {
+func newPrepareFixture(t *testing.T, params string, drivers ...*testDriver) (*CompositePlugin, *fake.Clientset, *resourceapi.ResourceClaim) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "params.yaml")
 	if err := os.WriteFile(path, []byte(params), 0600); err != nil {
@@ -59,7 +73,11 @@ func newPrepareFixture(t *testing.T, params string) (*CompositePlugin, *fake.Cli
 	}
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()
-	drapbv1.RegisterDRAPluginServer(server, &testDriver{})
+	driver := &testDriver{}
+	if len(drivers) != 0 {
+		driver = drivers[0]
+	}
+	drapbv1.RegisterDRAPluginServer(server, driver)
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Stop(); listener.Close() })
 	conn, err := grpc.NewClient("passthrough:///test",
@@ -70,6 +88,13 @@ func newPrepareFixture(t *testing.T, params string) (*CompositePlugin, *fake.Cli
 	}
 	t.Cleanup(func() { conn.Close() })
 	client := fake.NewClientset()
+	// The fake API does not assign UIDs; cleanup must exercise real identities.
+	var nextUID atomic.Uint64
+	client.PrependReactor("create", "resourceclaims", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		claim := action.(clienttesting.CreateAction).GetObject().(*resourceapi.ResourceClaim)
+		claim.UID = types.UID(fmt.Sprintf("shadow-%d", nextUID.Add(1)))
+		return false, nil, nil
+	})
 	gc := NewGRPCClient("")
 	gc.conns["gpu.test"] = conn
 	gc.conns["nic.test"] = conn
@@ -217,5 +242,157 @@ func TestPrepareExistingShadowConfiguration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrepareTemplateErrorDoesNotExposeValues(t *testing.T) {
+	const secret = "sensitive-config-sentinel"
+	p, client, claim := newPrepareFixture(t, `
+nic:
+  params: '{{range .CrossRails}}{{.}}{{end}}'
+  entries:
+    - values:
+        CrossRails: "`+secret+`"
+`)
+	replaceInventory(p, "10.7.0.4/16")
+	_, err := p.prepareClaim(context.Background(), claim)
+	if err == nil || !strings.Contains(err.Error(), "template execution failed") {
+		t.Fatalf("expected sanitized template error: %v", err)
+	}
+	for _, want := range []string{"nic", "nic.test/node/nic"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("missing identity %q in %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("preparation error leaked configured value: %v", err)
+	}
+	recorder := p.recorder.(*record.FakeRecorder)
+	foundFailure := false
+	for len(recorder.Events) > 0 {
+		event := <-recorder.Events
+		if strings.Contains(event, secret) {
+			t.Fatalf("Event leaked configured value: %s", event)
+		}
+		if strings.Contains(event, "PrepareFailed") {
+			foundFailure = true
+		}
+	}
+	if !foundFailure || len(client.Actions()) != 0 {
+		t.Fatal("expected failure Event with no shadow operations")
+	}
+}
+
+func TestStaleShadowCleanupRetry(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		for _, unprepare := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restart=%t/unprepare=%t", restart, unprepare), func(t *testing.T) {
+				driver := &testDriver{}
+				p, client, claim := newPrepareFixture(t, nicParams, driver)
+				path := filepath.Join(t.TempDir(), "state.db")
+				state, err := store.NewStateStore(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { state.Close() }()
+				p.stateStore = state
+				replaceInventory(p, "10.7.0.4/16")
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				member := p.deviceStore.Get("node", "pair").Members[1]
+				old, err := p.claimMgr.Create(ctx, claim, &member, "pair", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				driver.mu.Lock()
+				driver.failUnprepareUID = old.UID
+				driver.mu.Unlock()
+				if _, err := p.prepareClaim(ctx, claim); err == nil || !strings.Contains(err.Error(), "injected unprepare failure") {
+					t.Fatalf("expected propagated cleanup error: %v", err)
+				}
+				existing, err := client.ResourceV1().ResourceClaims(old.Namespace).Get(ctx, old.Name, metav1.GetOptions{})
+				if err != nil || string(existing.UID) != old.UID {
+					t.Fatalf("failed unprepare lost shadow: %v, %v", existing, err)
+				}
+				stored, err := state.GetShadows(string(claim.UID))
+				if err != nil || stored == nil || !stored.CleanupPending {
+					t.Fatalf("missing durable pending cleanup: %v, %v", stored, err)
+				}
+				foundUID := false
+				for _, entry := range stored.Shadows {
+					foundUID = foundUID || entry.UID == old.UID
+				}
+				if !foundUID {
+					t.Fatal("old UID missing from durable cleanup")
+				}
+				if restart {
+					if err := state.Close(); err != nil {
+						t.Fatal(err)
+					}
+					state, err = store.NewStateStore(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p = NewCompositePlugin(p.driverName, p.deviceStore, p.claimMgr, p.paramsResolver,
+						p.grpcClient, state, p.recorder)
+				}
+				retry := func() error {
+					if unprepare {
+						return p.unprepareClaim(ctx, kubeletplugin.NamespacedObject{
+							NamespacedName: types.NamespacedName{Namespace: claim.Namespace, Name: claim.Name}, UID: claim.UID,
+						})
+					}
+					_, err := p.prepareClaim(ctx, claim)
+					return err
+				}
+				client.ClearActions()
+				if err := retry(); err == nil {
+					t.Fatal("retry must remain blocked while old UID cannot unprepare")
+				}
+				for _, action := range client.Actions() {
+					if action.GetVerb() == "create" {
+						t.Fatal("created replacement before old UID cleanup")
+					}
+				}
+				driver.mu.Lock()
+				driver.failUnprepareUID = ""
+				driver.mu.Unlock()
+				if unprepare {
+					// Cleanup must not depend on the current mapping.
+					p.deviceStore.ReplaceAll(nil)
+				} else {
+					replaceInventory(p, "10.7.0.5/16")
+				}
+				if err := retry(); err != nil {
+					t.Fatalf("recovery failed: %v", err)
+				}
+				driver.mu.Lock()
+				oldCalls := 0
+				for _, uid := range driver.unprepareUIDs {
+					if uid == old.UID {
+						oldCalls++
+					}
+				}
+				driver.mu.Unlock()
+				if oldCalls != 3 {
+					t.Fatalf("expected three unprepare attempts for old UID, got %d", oldCalls)
+				}
+				stored, err = state.GetShadows(string(claim.UID))
+				if err != nil || (stored != nil && stored.CleanupPending) {
+					t.Fatalf("pending cleanup not cleared: %v, %v", stored, err)
+				}
+				if unprepare {
+					shadows, err := client.ResourceV1().ResourceClaims(old.Namespace).List(ctx, metav1.ListOptions{})
+					if err != nil || len(shadows.Items) != 0 || stored != nil {
+						t.Fatalf("unprepare leaked shadow/state: %v, %v, %v", shadows, stored, err)
+					}
+				} else {
+					current, err := client.ResourceV1().ResourceClaims(old.Namespace).Get(ctx, old.Name, metav1.GetOptions{})
+					if err != nil || string(current.UID) == old.UID {
+						t.Fatalf("expected new shadow UID: %v, %v", current, err)
+					}
+				}
+			})
+		}
 	}
 }

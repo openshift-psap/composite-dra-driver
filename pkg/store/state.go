@@ -20,6 +20,7 @@ type ShadowRecord struct {
 	CompositeClaimUID string        `json:"compositeClaimUID"`
 	Namespace         string        `json:"namespace"`
 	Shadows           []ShadowEntry `json:"shadows"`
+	CleanupPending    bool          `json:"cleanupPending,omitempty"`
 }
 
 type ShadowEntry struct {
