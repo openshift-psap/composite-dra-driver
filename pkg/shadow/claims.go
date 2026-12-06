@@ -4,14 +4,20 @@
 package shadow
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"reflect"
+	"slices"
 
 	resourceapi "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	resourceclient "k8s.io/client-go/kubernetes/typed/resource/v1"
 	"k8s.io/klog/v2"
 
@@ -81,7 +87,7 @@ func (m *ClaimManager) Create(
 	if opaqueConfig != nil {
 		allocationResult.Devices.Config = []resourceapi.DeviceAllocationConfiguration{
 			{
-				Source: resourceapi.AllocationConfigSourceClaim,
+				Source:   resourceapi.AllocationConfigSourceClaim,
 				Requests: []string{requestName},
 				DeviceConfiguration: resourceapi.DeviceConfiguration{
 					Opaque: &resourceapi.OpaqueDeviceConfiguration{
@@ -151,11 +157,15 @@ func (m *ClaimManager) Create(
 	}, nil
 }
 
-// Get fetches an existing shadow claim's info by its deterministic name.
+// Get fetches an existing shadow claim and checks its required configuration.
+// A non-nil info with an error identifies an owned shadow that needs cleanup
+// before retry; foreign claims are never returned for cleanup.
 func (m *ClaimManager) Get(
 	ctx context.Context,
 	compositeClaim *resourceapi.ResourceClaim,
 	member *store.DeviceMember,
+	requestName string,
+	opaqueConfig []byte,
 ) (*ShadowClaimInfo, error) {
 	shadowName := shadowClaimName(compositeClaim.Name, member)
 
@@ -164,11 +174,60 @@ func (m *ClaimManager) Get(
 		return nil, fmt.Errorf("get shadow claim %s: %w", shadowName, err)
 	}
 
-	return &ShadowClaimInfo{
+	if existing.Labels["composite-claim-uid"] != string(compositeClaim.UID) ||
+		existing.Labels["app.kubernetes.io/managed-by"] != m.driverName {
+		return nil, fmt.Errorf("existing shadow claim %s is not owned by this composite claim", shadowName)
+	}
+	info := &ShadowClaimInfo{
 		Namespace: existing.Namespace,
 		Name:      existing.Name,
 		UID:       string(existing.UID),
-	}, nil
+	}
+	if opaqueConfig != nil {
+		var want interface{}
+		if err := decodeParameters(opaqueConfig, &want); err != nil {
+			return info, fmt.Errorf("invalid expected parameters for shadow claim %s", shadowName)
+		}
+		if existing.Status.Allocation != nil {
+			for _, cfg := range existing.Status.Allocation.Devices.Config {
+				if cfg.Opaque == nil || cfg.Opaque.Driver != member.Driver ||
+					(len(cfg.Requests) != 0 && !slices.Contains(cfg.Requests, requestName)) {
+					continue
+				}
+				var got interface{}
+				if decodeParameters(cfg.Opaque.Parameters.Raw, &got) == nil && reflect.DeepEqual(got, want) {
+					return info, nil
+				}
+			}
+		}
+		return info, fmt.Errorf("existing shadow claim %s lacks matching required parameters; cleanup and retry required", shadowName)
+	}
+	return info, nil
+}
+
+func decodeParameters(data []byte, value *interface{}) error {
+	// Valid rejects trailing data, which Decoder.Decode alone would accept.
+	if !json.Valid(data) {
+		return fmt.Errorf("invalid parameter JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(value)
+}
+
+// DeleteShadow deletes only the recorded object, never a same-name replacement.
+func (m *ClaimManager) DeleteShadow(ctx context.Context, info *ShadowClaimInfo) error {
+	if info.UID == "" {
+		return fmt.Errorf("refusing to delete shadow claim %s/%s without UID", info.Namespace, info.Name)
+	}
+	uid := types.UID(info.UID)
+	err := m.client.ResourceClaims(info.Namespace).Delete(ctx, info.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid},
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete shadow claim %s/%s (UID %s): %w", info.Namespace, info.Name, info.UID, err)
+	}
+	return nil
 }
 
 // Delete removes a shadow ResourceClaim.

@@ -5,6 +5,7 @@ package plugin
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/record"
@@ -25,16 +27,17 @@ import (
 
 // CompositePlugin implements kubeletplugin.DRAPlugin for the composite driver.
 type CompositePlugin struct {
-	driverName      string
-	deviceStore     *store.DeviceStore
-	claimMgr        *shadow.ClaimManager
-	paramsResolver  *shadow.DeviceParamsResolver
-	grpcClient      *GRPCClient
-	stateStore      *store.StateStore
-	recorder        record.EventRecorder
+	driverName     string
+	deviceStore    *store.DeviceStore
+	claimMgr       *shadow.ClaimManager
+	paramsResolver *shadow.DeviceParamsResolver
+	grpcClient     *GRPCClient
+	stateStore     *store.StateStore
+	recorder       record.EventRecorder
 
-	mu           sync.Mutex
-	shadowClaims map[types.UID][]shadowRecord
+	mu             sync.Mutex
+	shadowClaims   map[types.UID][]shadowRecord
+	cleanupPending map[types.UID]bool
 }
 
 type shadowRecord struct {
@@ -63,6 +66,7 @@ func NewCompositePlugin(
 		stateStore:     stateStore,
 		recorder:       recorder,
 		shadowClaims:   make(map[types.UID][]shadowRecord),
+		cleanupPending: make(map[types.UID]bool),
 	}
 
 	if stateStore != nil {
@@ -101,15 +105,15 @@ func (p *CompositePlugin) HandleError(ctx context.Context, err error, msg string
 
 // memberWork holds the inputs and outputs for one member's parallel prepare.
 type memberWork struct {
-	pairIdx     int
-	memberIdx   int
-	member      store.DeviceMember
-	allocResult resourceapi.DeviceRequestAllocationResult
+	pairIdx      int
+	memberIdx    int
+	member       store.DeviceMember
+	allocResult  resourceapi.DeviceRequestAllocationResult
 	opaqueConfig []byte
 
-	shadow   shadowRecord
-	cdiIDs   []string
-	err      error
+	shadow shadowRecord
+	cdiIDs []string
+	err    error
 }
 
 func (p *CompositePlugin) prepareClaim(
@@ -117,6 +121,12 @@ func (p *CompositePlugin) prepareClaim(
 	claim *resourceapi.ResourceClaim,
 ) ([]kubeletplugin.Device, error) {
 	prepareStart := time.Now()
+
+	// Finish any failed prepare's cleanup using the recorded UIDs, before
+	// consulting mutable inventory or creating replacement shadow claims.
+	if _, err := p.retryPendingCleanup(ctx, claim); err != nil {
+		return nil, err
+	}
 
 	if claim.Status.Allocation == nil {
 		return nil, fmt.Errorf("claim %s/%s not allocated", claim.Namespace, claim.Name)
@@ -144,9 +154,18 @@ func (p *CompositePlugin) prepareClaim(
 		for memberIdx, member := range mapping.Members {
 			var opaqueConfig []byte
 			if p.paramsResolver != nil {
-				opaqueConfig = p.paramsResolver.ResolveForDevice(member.SourceName, member.Attributes, pairOrdinal)
-				if opaqueConfig == nil {
-					metrics.DeviceParamsErrorsTotal.WithLabelValues(composition).Inc()
+				var err error
+				opaqueConfig, err = p.paramsResolver.ResolveForDevice(member.SourceName, member.Attributes, pairOrdinal)
+				if err != nil {
+					metrics.DeviceParamsErrorsTotal.WithLabelValues(mapping.CompositionName).Inc()
+					err = fmt.Errorf("resolve parameters for source %s device %s/%s/%s: %w",
+						member.SourceName, member.Driver, member.Pool, member.Device, err)
+					klog.ErrorS(err, "plugin: device parameter resolution failed",
+						"namespace", claim.Namespace, "claim", claim.Name)
+					p.recorder.Eventf(claim, corev1.EventTypeWarning, "PrepareFailed", "%v", err)
+					// All members are resolved before any shadow creation or gRPC
+					// prepare. Kubelet can retry using the next inventory snapshot.
+					return nil, err
 				}
 			}
 			work = append(work, &memberWork{
@@ -171,8 +190,11 @@ func (p *CompositePlugin) prepareClaim(
 			if err != nil {
 				if errors.IsAlreadyExists(err) {
 					klog.V(2).InfoS("plugin: shadow claim already exists, fetching existing", "driver", w.member.Driver, "device", w.member.Device)
-					shadowInfo, err = p.claimMgr.Get(ctx, claim, &w.member)
+					shadowInfo, err = p.claimMgr.Get(ctx, claim, &w.member, w.allocResult.Request, w.opaqueConfig)
 					if err != nil {
+						if shadowInfo != nil {
+							w.shadow = shadowRecord{driverName: w.member.Driver, composition: composition, info: shadowInfo}
+						}
 						w.err = fmt.Errorf("get existing shadow for %s/%s: %w", w.member.Driver, w.member.Device, err)
 						return
 					}
@@ -201,8 +223,7 @@ func (p *CompositePlugin) prepareClaim(
 		}
 	}
 	if firstErr != nil {
-		p.cleanupShadows(ctx, shadows)
-		return nil, firstErr
+		return nil, stderrors.Join(firstErr, p.beginCleanup(ctx, claim, shadows))
 	}
 
 	// Phase 2: Call gRPC prepare on all underlying drivers in parallel
@@ -230,8 +251,7 @@ func (p *CompositePlugin) prepareClaim(
 		if w.err != nil {
 			p.recorder.Eventf(claim, corev1.EventTypeWarning, "PrepareFailed",
 				"gRPC prepare failed for driver %s: %v", w.shadow.driverName, w.err)
-			p.cleanupShadows(ctx, shadows)
-			return nil, w.err
+			return nil, stderrors.Join(w.err, p.beginCleanup(ctx, claim, shadows))
 		}
 	}
 
@@ -242,8 +262,8 @@ func (p *CompositePlugin) prepareClaim(
 		dev, ok := devicesByPair[key]
 		if !ok {
 			dev = &kubeletplugin.Device{
-				Requests: []string{w.allocResult.Request},
-				PoolName: w.allocResult.Pool,
+				Requests:   []string{w.allocResult.Request},
+				PoolName:   w.allocResult.Pool,
 				DeviceName: w.allocResult.Device,
 			}
 			devicesByPair[key] = dev
@@ -262,7 +282,9 @@ func (p *CompositePlugin) prepareClaim(
 	p.shadowClaims[claim.UID] = shadows
 	p.mu.Unlock()
 
-	p.persistShadows(claim, shadows)
+	if err := p.persistShadows(claim, shadows, false); err != nil {
+		klog.ErrorS(err, "plugin: persist shadow state failed", "uid", claim.UID)
+	}
 
 	elapsed := time.Since(prepareStart)
 	metrics.PrepareDurationSeconds.WithLabelValues(composition).Observe(elapsed.Seconds())
@@ -281,6 +303,12 @@ func (p *CompositePlugin) unprepareClaim(
 	ctx context.Context,
 	claim kubeletplugin.NamespacedObject,
 ) error {
+	if pending, err := p.retryPendingCleanup(ctx, &resourceapi.ResourceClaim{
+		ObjectMeta: metav1.ObjectMeta{Namespace: claim.Namespace, Name: claim.Name, UID: claim.UID},
+	}); pending {
+		return err
+	}
+
 	p.mu.Lock()
 	shadows := p.shadowClaims[claim.UID]
 	delete(p.shadowClaims, claim.UID)
@@ -330,16 +358,65 @@ func (p *CompositePlugin) unprepareClaim(
 	return nil
 }
 
-func (p *CompositePlugin) cleanupShadows(ctx context.Context, shadows []shadowRecord) {
+func (p *CompositePlugin) cleanupShadows(ctx context.Context, shadows []shadowRecord) error {
+	var errs []error
 	for _, sr := range shadows {
-		_ = p.grpcClient.Unprepare(ctx, sr.driverName, sr.info)
-		_ = p.claimMgr.Delete(ctx, sr.info.Namespace, sr.info.Name)
+		if err := p.grpcClient.Unprepare(ctx, sr.driverName, sr.info); err != nil {
+			errs = append(errs, fmt.Errorf("unprepare shadow %s/%s (UID %s): %w",
+				sr.info.Namespace, sr.info.Name, sr.info.UID, err))
+			continue
+		}
+		if err := p.claimMgr.DeleteShadow(ctx, sr.info); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return stderrors.Join(errs...)
 }
 
-func (p *CompositePlugin) persistShadows(claim *resourceapi.ResourceClaim, shadows []shadowRecord) {
+func (p *CompositePlugin) beginCleanup(ctx context.Context, claim *resourceapi.ResourceClaim, shadows []shadowRecord) error {
+	if len(shadows) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	p.shadowClaims[claim.UID] = shadows
+	p.cleanupPending[claim.UID] = true
+	p.mu.Unlock()
+	_, err := p.retryPendingCleanup(ctx, claim)
+	return err
+}
+
+// Retain the full cleanup snapshot until all operations succeed. Unprepare is
+// idempotent and UID-constrained deletion tolerates already-deleted shadows.
+// Persist before attempting cleanup, so a restart cannot lose a prepared UID.
+func (p *CompositePlugin) retryPendingCleanup(ctx context.Context, claim *resourceapi.ResourceClaim) (bool, error) {
+	p.mu.Lock()
+	pending := p.cleanupPending[claim.UID]
+	shadows := p.shadowClaims[claim.UID]
+	p.mu.Unlock()
+	if !pending {
+		return false, nil
+	}
+	if err := p.persistShadows(claim, shadows, true); err != nil {
+		return true, fmt.Errorf("persist pending shadow cleanup: %w", err)
+	}
+	if err := p.cleanupShadows(ctx, shadows); err != nil {
+		return true, fmt.Errorf("shadow cleanup pending: %w", err)
+	}
+	if p.stateStore != nil {
+		if err := p.stateStore.DeleteShadows(string(claim.UID)); err != nil {
+			return true, fmt.Errorf("delete pending shadow cleanup state: %w", err)
+		}
+	}
+	p.mu.Lock()
+	delete(p.cleanupPending, claim.UID)
+	delete(p.shadowClaims, claim.UID)
+	p.mu.Unlock()
+	return true, nil
+}
+
+func (p *CompositePlugin) persistShadows(claim *resourceapi.ResourceClaim, shadows []shadowRecord, cleanupPending bool) error {
 	if p.stateStore == nil {
-		return
+		return nil
 	}
 	entries := make([]store.ShadowEntry, len(shadows))
 	for i, sr := range shadows {
@@ -351,13 +428,12 @@ func (p *CompositePlugin) persistShadows(claim *resourceapi.ResourceClaim, shado
 			Composition: sr.composition,
 		}
 	}
-	if err := p.stateStore.SaveShadows(store.ShadowRecord{
+	return p.stateStore.SaveShadows(store.ShadowRecord{
 		CompositeClaimUID: string(claim.UID),
 		Namespace:         claim.Namespace,
 		Shadows:           entries,
-	}); err != nil {
-		klog.ErrorS(err, "plugin: persist shadow state failed", "uid", claim.UID)
-	}
+		CleanupPending:    cleanupPending,
+	})
 }
 
 func (p *CompositePlugin) deleteShadowState(compositeClaimUID string) {
@@ -392,6 +468,9 @@ func (p *CompositePlugin) restoreFromState() {
 			})
 		}
 		p.shadowClaims[uid] = shadows
+		if rec.CleanupPending {
+			p.cleanupPending[uid] = true
+		}
 	}
 	klog.InfoS("plugin: restored shadow claim records from state", "count", len(records))
 }
