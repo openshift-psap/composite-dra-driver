@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	resourceapi "k8s.io/api/resource/v1"
@@ -34,6 +35,15 @@ func writeParamsFile(t *testing.T, content string) string {
 	return path
 }
 
+func mustResolve(t *testing.T, r *DeviceParamsResolver, source string, attrs map[string]resourceapi.DeviceAttribute, ordinal int) []byte {
+	t.Helper()
+	result, err := r.ResolveForDevice(source, attrs, ordinal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
 func TestResolve_MatchByPrefix(t *testing.T) {
 	path := writeParamsFile(t, `
 nic:
@@ -58,7 +68,7 @@ nic:
 	attrs := map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}
-	result := r.ResolveForDevice("nic", attrs, 3)
+	result := mustResolve(t, r, "nic", attrs, 3)
 	if result == nil {
 		t.Fatal("expected result, got nil")
 	}
@@ -96,7 +106,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/rdma": boolAttr(true),
 	}, 0)
 	if result == nil {
@@ -139,7 +149,7 @@ nic:
 		"dra.net/ipv4":     strAttr("10.0.0.5/16"),
 		"dra.net/numaNode": intAttr(1),
 	}
-	result := r.ResolveForDevice("nic", attrs, 0)
+	result := mustResolve(t, r, "nic", attrs, 0)
 	if result == nil {
 		t.Fatal("expected result")
 	}
@@ -164,7 +174,7 @@ gpu:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("gpu", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "gpu", map[string]resourceapi.DeviceAttribute{
 		"gpu.nvidia.com/model": strAttr("B200"),
 	}, 0)
 	if result == nil {
@@ -190,9 +200,12 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result, err := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("172.16.1.1/24"),
 	}, 0)
+	if err == nil {
+		t.Fatal("expected error for unmatched configured source")
+	}
 	if result != nil {
 		t.Errorf("expected nil, got %s", string(result))
 	}
@@ -210,7 +223,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("storage", map[string]resourceapi.DeviceAttribute{}, 0)
+	result := mustResolve(t, r, "storage", map[string]resourceapi.DeviceAttribute{}, 0)
 	if result != nil {
 		t.Errorf("expected nil for unknown source, got %s", string(result))
 	}
@@ -244,7 +257,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}, 0)
 	if result == nil {
@@ -286,7 +299,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}, 0)
 
@@ -327,15 +340,15 @@ nic:
             Gateway: "10.0.3.254"
 `)
 	nodeLabels := map[string]string{
-		"kubernetes.io/hostname":       "rack-a-node-3",
-		"topology.kubernetes.io/rack":  "rack-a",
+		"kubernetes.io/hostname":      "rack-a-node-3",
+		"topology.kubernetes.io/rack": "rack-a",
 	}
 	r, err := NewDeviceParamsResolver(path, "rack-a-node-3", nodeLabels)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}, 0)
 
@@ -361,7 +374,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/mtu": intAttr(9000),
 	}, 0)
 	if result == nil {
@@ -384,7 +397,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}, 0)
 	if result == nil {
@@ -415,7 +428,7 @@ nic:
 		t.Fatal(err)
 	}
 
-	result := r.ResolveForDevice("nic", map[string]resourceapi.DeviceAttribute{
+	result := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
 		"dra.net/ipv4": strAttr("10.0.0.5/16"),
 	}, 0)
 	if result == nil {
@@ -440,6 +453,75 @@ func TestNewDeviceParamsResolver_FileMissing(t *testing.T) {
 	_, err := NewDeviceParamsResolver("/nonexistent/path.yaml", "node-1", nil)
 	if err == nil {
 		t.Fatal("expected error for missing file")
+	}
+}
+
+func TestResolve_FailureModes(t *testing.T) {
+	for _, tt := range []struct {
+		name, config, wantError string
+	}{
+		{"missing match attribute", `
+nic:
+  params: '{}'
+  entries:
+    - match:
+        dra.net/ipv4: {prefix: "10.7."}
+`, "dra.net/ipv4=<missing"},
+		{"missing template attribute", `
+nic:
+  params: '{"ip":"{{device "dra.net/ipv4"}}"}'
+  entries: [{}]
+`, `missing device attribute`},
+		{"missing template value", `
+nic:
+  params: '{"gateway":"{{.Gateway}}"}'
+  entries: [{}]
+`, `Gateway`},
+		{"invalid JSON", `
+nic:
+  params: '{"mtu":invalid}'
+  entries: [{}]
+`, `invalid JSON`},
+		{"optional rendering still fails", `
+nic:
+  optional: true
+  params: '{"mtu":{{device "dra.net/mtu"}}}'
+  entries: [{}]
+`, `missing device attribute`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, err := NewDeviceParamsResolver(writeParamsFile(t, tt.config), "node", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := r.ResolveForDevice("nic", nil, 0)
+			if result != nil || err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("result=%s error=%v, want %q", result, err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestResolve_OptionalNoMatch(t *testing.T) {
+	r, err := NewDeviceParamsResolver(writeParamsFile(t, `
+nic:
+  optional: true
+  params: '{"mode":"ethernet"}'
+  entries:
+    - match:
+        dra.net/ipv4: {prefix: "10.7."}
+`), "node", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustResolve(t, r, "nic", nil, 0); got != nil {
+		t.Fatalf("expected optional device-only config, got %s", got)
+	}
+	// A matching entry with omitted values still renders a static template.
+	if got := mustResolve(t, r, "nic", map[string]resourceapi.DeviceAttribute{
+		"dra.net/ipv4": strAttr("10.7.0.4/16"),
+	}, 0); string(got) != `{"mode":"ethernet"}` {
+		t.Fatalf("unexpected config: %s", got)
 	}
 }
 

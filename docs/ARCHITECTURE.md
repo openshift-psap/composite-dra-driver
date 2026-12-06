@@ -163,6 +163,27 @@ In the composite ResourceSlice, attributes are prefixed by source name: `nvidia/
 
 The `DeviceParamsResolver` (`pkg/shadow/params.go`) resolves per-device opaque parameters from an external ConfigMap. This is how driver-specific configuration (e.g., RDMA routing tables, gateway addresses) flows through to shadow claims without the composite driver interpreting it.
 
+Sources present in the parameter file are **required by default**: no matching
+entry, a missing template attribute/value, or invalid rendered JSON fails claim
+preparation before any shadow claims are created. Kubelet retries preparation
+against the current device inventory; the driver does not preserve old IPs.
+Failures identify the source/device and match attributes, and increment
+`composite_dra_device_params_errors_total`. Sources absent from the parameter
+file (for example, GPUs) require no configuration and do not increment this
+counter.
+
+For intentional device-only operation on unmatched devices, set `optional: true`
+alongside that source's `params` and `entries`. This opts out only on **no match**;
+matched templates must still render successfully. Existing configurations that
+relied on silent no-match fallback must explicitly opt in. Ethernet sources
+requiring network configuration should retain the default. An entry with omitted
+`values` can still match and render a template using device attributes.
+
+When retrying with existing shadow claims, required opaque parameters must match
+the resolved configuration. Owned shadows with missing or stale parameters are
+unprepared and cleaned up, and preparation returns an error for retry rather
+than delegating a device-only prepare.
+
 Resolution chain:
 
 1. Match device attributes against entries (prefix/exact matchers on attribute values)

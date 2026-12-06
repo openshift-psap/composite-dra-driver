@@ -5,9 +5,11 @@ package shadow
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"text/template"
 
@@ -25,6 +27,7 @@ type DeviceParamsResolver struct {
 }
 
 type sourceParamsConfig struct {
+	optional       bool
 	paramsTemplate *template.Template
 	entries        []paramEntry
 	overrides      []overrideEntry
@@ -46,6 +49,7 @@ type overrideEntry struct {
 }
 
 type sourceParamsYAML struct {
+	Optional  bool            `json:"optional,omitempty"`
 	Params    string          `json:"params"`
 	Entries   []paramEntry    `json:"entries"`
 	Overrides []overrideEntry `json:"overrides,omitempty"`
@@ -75,11 +79,12 @@ func NewDeviceParamsResolver(path, nodeName string, nodeLabels map[string]string
 			"device":  func(key string) interface{} { return nil },
 			"network": networkCIDR,
 		}
-		tmpl, err := template.New(name).Funcs(funcMap).Parse(sp.Params)
+		tmpl, err := template.New(name).Option("missingkey=error").Funcs(funcMap).Parse(sp.Params)
 		if err != nil {
 			return nil, fmt.Errorf("parse template for source %q: %w", name, err)
 		}
 		sources[name] = &sourceParamsConfig{
+			optional:       sp.Optional,
 			paramsTemplate: tmpl,
 			entries:        sp.Entries,
 			overrides:      sp.Overrides,
@@ -93,20 +98,26 @@ func NewDeviceParamsResolver(path, nodeName string, nodeLabels map[string]string
 	}, nil
 }
 
-// ResolveForDevice returns opaque params JSON for a device, or nil if no match.
+// ResolveForDevice returns opaque params JSON. An absent source, or an explicitly
+// optional source with no matching entry, needs no config and returns (nil, nil).
+// Configured sources otherwise fail closed so transient inventory cannot silently
+// turn a configured allocation into a device-only allocation.
 func (r *DeviceParamsResolver) ResolveForDevice(
 	sourceName string,
 	attrs map[string]resourceapi.DeviceAttribute,
 	pairOrdinal int,
-) []byte {
+) ([]byte, error) {
 	src, ok := r.sources[sourceName]
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
-	baseValues := r.findMatchingEntry(src.entries, attrs)
-	if baseValues == nil {
-		return nil
+	baseValues, matched := r.findMatchingEntry(src.entries, attrs)
+	if !matched {
+		if src.optional {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("source %q: no matching parameter entry (%s)", sourceName, matchDiagnostics(src.entries, attrs))
 	}
 
 	merged := copyValues(baseValues)
@@ -123,27 +134,26 @@ func (r *DeviceParamsResolver) ResolveForDevice(
 		}
 	}
 
-	deviceFunc := func(key string) interface{} {
+	deviceFunc := func(key string) (interface{}, error) {
 		attr, ok := attrs[key]
 		if !ok {
-			return nil
+			return nil, fmt.Errorf("missing device attribute %q", key)
 		}
 		if attr.StringValue != nil {
-			return *attr.StringValue
+			return *attr.StringValue, nil
 		}
 		if attr.IntValue != nil {
-			return *attr.IntValue
+			return *attr.IntValue, nil
 		}
 		if attr.BoolValue != nil {
-			return *attr.BoolValue
+			return *attr.BoolValue, nil
 		}
-		return nil
+		return nil, fmt.Errorf("unsupported device attribute %q", key)
 	}
 
 	tmpl, err := src.paramsTemplate.Clone()
 	if err != nil {
-		klog.ErrorS(err, "params: clone template failed", "source", sourceName)
-		return nil
+		return nil, fmt.Errorf("source %q: clone parameter template: %w", sourceName, err)
 	}
 	tmpl.Funcs(template.FuncMap{
 		"device":  deviceFunc,
@@ -154,20 +164,43 @@ func (r *DeviceParamsResolver) ResolveForDevice(
 
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, td); err != nil {
-		klog.ErrorS(err, "params: execute template failed", "source", sourceName)
-		return nil
+		return nil, fmt.Errorf("source %q: execute parameter template: %w", sourceName, err)
 	}
 
-	return buf.Bytes()
+	if !json.Valid(buf.Bytes()) {
+		return nil, fmt.Errorf("source %q: parameter template rendered invalid JSON", sourceName)
+	}
+	return buf.Bytes(), nil
 }
 
-func (r *DeviceParamsResolver) findMatchingEntry(entries []paramEntry, attrs map[string]resourceapi.DeviceAttribute) map[string]interface{} {
+func (r *DeviceParamsResolver) findMatchingEntry(entries []paramEntry, attrs map[string]resourceapi.DeviceAttribute) (map[string]interface{}, bool) {
 	for _, entry := range entries {
 		if matchesDevice(entry.Match, attrs) {
-			return entry.Values
+			return entry.Values, true
 		}
 	}
-	return nil
+	return nil, false
+}
+
+// Report only attributes used for matching, never opaque parameter values.
+func matchDiagnostics(entries []paramEntry, attrs map[string]resourceapi.DeviceAttribute) string {
+	keys := map[string]bool{}
+	for _, entry := range entries {
+		for key := range entry.Match {
+			keys[key] = true
+		}
+	}
+	var details []string
+	for key := range keys {
+		value, ok := getAttrString(attrs, key)
+		if !ok {
+			details = append(details, key+"=<missing or unsupported>")
+		} else {
+			details = append(details, fmt.Sprintf("%s=%q", key, value))
+		}
+	}
+	sort.Strings(details)
+	return strings.Join(details, ", ")
 }
 
 // findMatchingEntryByMatch finds override entries that match the same device,

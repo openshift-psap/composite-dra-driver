@@ -25,13 +25,13 @@ import (
 
 // CompositePlugin implements kubeletplugin.DRAPlugin for the composite driver.
 type CompositePlugin struct {
-	driverName      string
-	deviceStore     *store.DeviceStore
-	claimMgr        *shadow.ClaimManager
-	paramsResolver  *shadow.DeviceParamsResolver
-	grpcClient      *GRPCClient
-	stateStore      *store.StateStore
-	recorder        record.EventRecorder
+	driverName     string
+	deviceStore    *store.DeviceStore
+	claimMgr       *shadow.ClaimManager
+	paramsResolver *shadow.DeviceParamsResolver
+	grpcClient     *GRPCClient
+	stateStore     *store.StateStore
+	recorder       record.EventRecorder
 
 	mu           sync.Mutex
 	shadowClaims map[types.UID][]shadowRecord
@@ -101,15 +101,15 @@ func (p *CompositePlugin) HandleError(ctx context.Context, err error, msg string
 
 // memberWork holds the inputs and outputs for one member's parallel prepare.
 type memberWork struct {
-	pairIdx     int
-	memberIdx   int
-	member      store.DeviceMember
-	allocResult resourceapi.DeviceRequestAllocationResult
+	pairIdx      int
+	memberIdx    int
+	member       store.DeviceMember
+	allocResult  resourceapi.DeviceRequestAllocationResult
 	opaqueConfig []byte
 
-	shadow   shadowRecord
-	cdiIDs   []string
-	err      error
+	shadow shadowRecord
+	cdiIDs []string
+	err    error
 }
 
 func (p *CompositePlugin) prepareClaim(
@@ -144,9 +144,18 @@ func (p *CompositePlugin) prepareClaim(
 		for memberIdx, member := range mapping.Members {
 			var opaqueConfig []byte
 			if p.paramsResolver != nil {
-				opaqueConfig = p.paramsResolver.ResolveForDevice(member.SourceName, member.Attributes, pairOrdinal)
-				if opaqueConfig == nil {
-					metrics.DeviceParamsErrorsTotal.WithLabelValues(composition).Inc()
+				var err error
+				opaqueConfig, err = p.paramsResolver.ResolveForDevice(member.SourceName, member.Attributes, pairOrdinal)
+				if err != nil {
+					metrics.DeviceParamsErrorsTotal.WithLabelValues(mapping.CompositionName).Inc()
+					err = fmt.Errorf("resolve parameters for source %s device %s/%s/%s: %w",
+						member.SourceName, member.Driver, member.Pool, member.Device, err)
+					klog.ErrorS(err, "plugin: device parameter resolution failed",
+						"namespace", claim.Namespace, "claim", claim.Name)
+					p.recorder.Eventf(claim, corev1.EventTypeWarning, "PrepareFailed", "%v", err)
+					// All members are resolved before any shadow creation or gRPC
+					// prepare. Kubelet can retry using the next inventory snapshot.
+					return nil, err
 				}
 			}
 			work = append(work, &memberWork{
@@ -171,8 +180,11 @@ func (p *CompositePlugin) prepareClaim(
 			if err != nil {
 				if errors.IsAlreadyExists(err) {
 					klog.V(2).InfoS("plugin: shadow claim already exists, fetching existing", "driver", w.member.Driver, "device", w.member.Device)
-					shadowInfo, err = p.claimMgr.Get(ctx, claim, &w.member)
+					shadowInfo, err = p.claimMgr.Get(ctx, claim, &w.member, w.allocResult.Request, w.opaqueConfig)
 					if err != nil {
+						if shadowInfo != nil {
+							w.shadow = shadowRecord{driverName: w.member.Driver, composition: composition, info: shadowInfo}
+						}
 						w.err = fmt.Errorf("get existing shadow for %s/%s: %w", w.member.Driver, w.member.Device, err)
 						return
 					}
@@ -242,8 +254,8 @@ func (p *CompositePlugin) prepareClaim(
 		dev, ok := devicesByPair[key]
 		if !ok {
 			dev = &kubeletplugin.Device{
-				Requests: []string{w.allocResult.Request},
-				PoolName: w.allocResult.Pool,
+				Requests:   []string{w.allocResult.Request},
+				PoolName:   w.allocResult.Pool,
 				DeviceName: w.allocResult.Device,
 			}
 			devicesByPair[key] = dev
