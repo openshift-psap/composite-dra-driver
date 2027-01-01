@@ -217,7 +217,7 @@ compositions:
         attribute: "resource.kubernetes.io/pcieRoot"
     filters:
       nic:
-        cel: 'device.attributes["dra.net"].rdma == true'
+        cel: 'device.attributes["dra.net"].rdma == true && device.attributes["dra.net"].state == "up" && has(device.attributes["dra.net"].ipv4)'
 
 deviceParams:
   configMapPath: "/etc/composite-dra/device-params/params.yaml"

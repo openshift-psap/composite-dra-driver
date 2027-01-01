@@ -16,7 +16,10 @@ compositions:
         attribute: "resource.kubernetes.io/pcieRoot"
     filters:
       nic:
-        cel: 'device.attributes["dra.net"].rdma == true && !has(device.attributes["dra.net"].isSriovVf) && !device.attributes["dra.net"].ipv4.startsWith("172.24.") && !device.attributes["dra.net"].ipv4.startsWith("172.25.")'
+        # Unified cluster-agnostic CEL (same as values.yaml) — node.has* makes it generic.
+        # See values.yaml: Janus (0/8 have ipv4) → skip → 8/8; Fire/B200 (7/8 have ipv4) → require → 7/8 (e9-00-0 dropped).
+        # No per-cluster fork; pairer.go enforceNodePresence() is fallback for legacy CEL.
+        cel: 'device.attributes["dra.net"].rdma == true && (!node.hasState || device.attributes["dra.net"].state == "up") && (!node.hasIpv4 || (has(device.attributes["dra.net"].ipv4) && device.attributes["dra.net"].ipv4 != "")) && (!node.hasIsSriovVf || !device.attributes["dra.net"].isSriovVf) && (!node.hasIpv4 || (!device.attributes["dra.net"].ipv4.startsWith("172.24.") && !device.attributes["dra.net"].ipv4.startsWith("172.25.")))'
     pairingMode: "auto"
     transportMode: "ethernet"
   - name: "gpu"

@@ -22,9 +22,21 @@ type CELFilter struct {
 	env   *cel.Env
 }
 
+// NodePresence indicates which dra.net attributes are reported anywhere on the node.
+// Used for cluster-agnostic filtering: Janus H200 lacks ipv4/state entirely (expected),
+// Fire B200 reports them on 7/8 peers (missing on e9-00-0 is fault). CEL can reference
+// node.hasIpv4 / node.hasState to make optional checks cluster-agnostic.
+type NodePresence struct {
+	HasIPv4      bool
+	HasState     bool
+	HasIfName    bool
+	HasIsSriovVf bool
+}
+
 func NewCELFilter() (*CELFilter, error) {
 	env, err := cel.NewEnv(
 		cel.Variable("device", cel.MapType(cel.StringType, cel.DynType)),
+		cel.Variable("node", cel.MapType(cel.StringType, cel.DynType)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create CEL env: %w", err)
@@ -44,6 +56,18 @@ func NewCELFilter() (*CELFilter, error) {
 // We flatten this to: device.attributes is a map[string]any where keys are
 // domain/attrName and values are the Go primitives.
 func (f *CELFilter) Match(expression string, attrs map[string]resourceapi.DeviceAttribute) bool {
+	return f.MatchWithNode(expression, attrs, nil)
+}
+
+// MatchWithNode evaluates CEL with additional node-level presence info.
+// If nodePresence is nil, node variable is empty (backward compat: has(node.hasIpv4)==false).
+// Cluster-agnostic example:
+//   device.attributes["dra.net"].rdma == true &&
+//   (!node.hasState || device.attributes["dra.net"].state == "up") &&
+//   (!node.hasIpv4 || has(device.attributes["dra.net"].ipv4) && device.attributes["dra.net"].ipv4 != "")
+//   Janus (node.hasIpv4==false) → ipv4 check skipped → 8/8 pass.
+//   Fire  (node.hasIpv4==true ) → ipv4 required → bad e9-00-0 filtered → 7/8.
+func (f *CELFilter) MatchWithNode(expression string, attrs map[string]resourceapi.DeviceAttribute, nodePresence *NodePresence) bool {
 	prog, err := f.getProgram(expression)
 	if err != nil {
 		klog.V(2).InfoS("cel: compile failed", "expression", expression, "err", err)
@@ -51,8 +75,10 @@ func (f *CELFilter) Match(expression string, attrs map[string]resourceapi.Device
 	}
 
 	deviceMap := buildDeviceMap(attrs)
+	nodeMap := buildNodeMap(nodePresence)
 	out, _, err := prog.Eval(map[string]interface{}{
 		"device": deviceMap,
+		"node":   nodeMap,
 	})
 	if err != nil {
 		klog.V(4).InfoS("cel: eval failed", "expression", expression, "err", err)
@@ -132,6 +158,23 @@ func attrToValue(attr resourceapi.DeviceAttribute) interface{} {
 		return *attr.IntValue
 	}
 	return nil
+}
+
+func buildNodeMap(presence *NodePresence) map[string]interface{} {
+	if presence == nil {
+		return map[string]interface{}{
+			"hasIpv4":      false,
+			"hasState":     false,
+			"hasIfName":    false,
+			"hasIsSriovVf": false,
+		}
+	}
+	return map[string]interface{}{
+		"hasIpv4":      presence.HasIPv4,
+		"hasState":     presence.HasState,
+		"hasIfName":    presence.HasIfName,
+		"hasIsSriovVf": presence.HasIsSriovVf,
+	}
 }
 
 // Ensure ref.Val interface is not needed — cel-go handles Go native types.

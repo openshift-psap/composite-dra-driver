@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
@@ -17,12 +18,12 @@ import (
 
 // SourceDevice is a device from an underlying driver's ResourceSlice.
 type SourceDevice struct {
-	SourceName string
-	Driver     string
-	Pool       string
-	DeviceName string
+	SourceName      string
+	Driver          string
+	Pool            string
+	DeviceName      string
 	DeviceClassName string
-	Attributes map[string]resourceapi.DeviceAttribute
+	Attributes      map[string]resourceapi.DeviceAttribute
 }
 
 // CompositeDevice is a generated composite device ready for publishing.
@@ -34,10 +35,14 @@ type CompositeDevice struct {
 
 // Pairer computes valid device groupings from source devices according to composition rules.
 type Pairer struct {
-	sources      map[string]*config.SourceConfig
-	compositions []config.CompositionConfig
-	celFilter    *CELFilter
-	nodeLabels   map[string]string
+	sources       map[string]*config.SourceConfig
+	compositions  []config.CompositionConfig
+	celFilter     *CELFilter
+	nodeLabels    map[string]string
+	lastFiltered  map[string][]SourceDevice
+	lastPassLen   map[string]int
+	lastPublish   time.Time
+	lastPublished map[string]int
 }
 
 func NewPairer(sources []config.SourceConfig, compositions []config.CompositionConfig, nodeLabels map[string]string) *Pairer {
@@ -50,10 +55,13 @@ func NewPairer(sources []config.SourceConfig, compositions []config.CompositionC
 		klog.ErrorS(err, "pairer: CEL filter init failed, filters disabled")
 	}
 	return &Pairer{
-		sources:      srcMap,
-		compositions: compositions,
-		celFilter:    celFilter,
-		nodeLabels:   nodeLabels,
+		sources:       srcMap,
+		compositions:  compositions,
+		celFilter:     celFilter,
+		nodeLabels:    nodeLabels,
+		lastFiltered:  make(map[string][]SourceDevice),
+		lastPassLen:   make(map[string]int),
+		lastPublished: make(map[string]int),
 	}
 }
 
@@ -338,12 +346,12 @@ func (p *Pairer) buildCompositeDevice(comp config.CompositionConfig, combo map[s
 			nameParts = append(nameParts, sanitizeName(dev.DeviceName))
 
 			members = append(members, store.DeviceMember{
-				SourceName:     src.Name,
-				Driver:         src.Driver,
-				Pool:           dev.Pool,
-				Device:         dev.DeviceName,
+				SourceName:      src.Name,
+				Driver:          src.Driver,
+				Pool:            dev.Pool,
+				Device:          dev.DeviceName,
 				DeviceClassName: src.DeviceClassName,
-				Attributes:     dev.Attributes,
+				Attributes:      dev.Attributes,
 			})
 		}
 	}
@@ -431,12 +439,140 @@ func (p *Pairer) applyFilter(devices []SourceDevice, f config.FilterConfig) []So
 	if f.CEL == "" || p.celFilter == nil {
 		return devices
 	}
+	// Compute node-level presence for CEL node.has* variables and for
+	// fallback enforceNodePresence (handles legacy CEL without node).
+	nodePresence := p.computeNodePresence(devices)
+
 	var filtered []SourceDevice
 	for _, dev := range devices {
-		if p.celFilter.Match(f.CEL, dev.Attributes) {
+		if p.celFilter.MatchWithNode(f.CEL, dev.Attributes, nodePresence) {
 			filtered = append(filtered, dev)
 		}
 	}
 	klog.V(2).InfoS("pairer: CEL filter applied", "expression", f.CEL, "passed", len(filtered), "total", len(devices))
+
+	// Node-aware refinement: the generic CEL
+	//   (!has(ipv4) || ipv4!="") lets Janus H200 VFs pass (they lack ipv4/state entirely)
+	//   but also lets Fire/B200 incomplete devices through (e.g. k6qsd pci-0000-e9-00-0
+	//   missing ipv4/ifName/state). Strict has(ipv4) fixes Fire to 7/8 degraded but
+	//   breaks Janus to 0/8. Cluster-agnostic fix: if any peer on this node reports
+	//   ipv4/state/ifName, require it for all filtered devices. Janus (0/8 have ipv4)
+	//   → missing is expected → keep 8. Fire (7/8 have ipv4) → missing is fault → drop to 7.
+	//   This avoids dra.net prepare failure:
+	//     "source nic: no matching parameter entry (dra.net/ipv4=<missing>)"
+	//   without per-cluster CEL forks.
+	filtered = p.enforceNodePresence(devices, filtered)
+
+	// Stability guard: if filter transiently yields 0 but we previously had
+	// devices and source still has same total, keep last good set for 5m.
+	// Janus H200 VFs lack dra.net/state,ipv4 and flap 8→0→4; Fire B200
+	// transient ipv4 missing should still be filtered at prepare time.
+	if len(filtered) == 0 && len(devices) > 0 {
+		if last, ok := p.lastFiltered[f.CEL]; ok && len(last) > 0 && time.Since(p.lastPublish) < 5*time.Minute {
+			klog.InfoS("pairer: flap guard keeping last good", "cel", f.CEL, "last", len(last), "total", len(devices))
+			return last
+		}
+	}
+	// remember for next flap check
+	p.lastFiltered[f.CEL] = filtered
+	p.lastPassLen[f.CEL] = len(filtered)
+	if len(filtered) > 0 {
+		p.lastPublish = time.Now()
+	}
 	return filtered
+}
+
+// enforceNodePresence implements cluster-agnostic incomplete-device filtering.
+// If any device on the node has a given attribute (ipv4, state, ifName),
+// that attribute is considered required for this fabric and missing/invalid
+// devices are dropped. Nodes where no device has the attribute (e.g. Janus
+// H200 VFs without ipv4/state) are untouched.
+func (p *Pairer) enforceNodePresence(allDevices, filtered []SourceDevice) []SourceDevice {
+	hasIPv4 := hasAttrValue(allDevices, "dra.net/ipv4")
+	hasState := hasAttr(allDevices, "dra.net/state")
+	hasIfName := hasAttrValue(allDevices, "dra.net/ifName")
+	hasIsSriovVf := hasAttr(allDevices, "dra.net/isSriovVf")
+
+	if !hasIPv4 && !hasState && !hasIfName && !hasIsSriovVf {
+		return filtered
+	}
+
+	var out []SourceDevice
+	for _, dev := range filtered {
+		if hasIPv4 {
+			ipv4, ok := getAttributeString(dev.Attributes, "dra.net/ipv4")
+			if !ok || ipv4 == "" {
+				klog.V(2).InfoS("pairer: node-aware drop missing ipv4", "device", dev.DeviceName)
+				continue
+			}
+			if strings.HasPrefix(ipv4, "172.24.") || strings.HasPrefix(ipv4, "172.25.") {
+				klog.V(2).InfoS("pairer: node-aware drop 172.24/25 ipv4", "device", dev.DeviceName, "ipv4", ipv4)
+				continue
+			}
+		}
+		if hasState {
+			state, ok := getAttributeString(dev.Attributes, "dra.net/state")
+			if !ok || state != "up" {
+				klog.V(2).InfoS("pairer: node-aware drop not-up state", "device", dev.DeviceName, "state", state)
+				continue
+			}
+		}
+		if hasIfName {
+			ifName, ok := getAttributeString(dev.Attributes, "dra.net/ifName")
+			if !ok || ifName == "" {
+				klog.V(2).InfoS("pairer: node-aware drop missing ifName", "device", dev.DeviceName)
+				continue
+			}
+		}
+		if hasIsSriovVf {
+			if v, ok := dev.Attributes["dra.net/isSriovVf"]; ok && v.BoolValue != nil && *v.BoolValue {
+				klog.V(2).InfoS("pairer: node-aware drop isSriovVf=true", "device", dev.DeviceName)
+				continue
+			}
+		}
+		out = append(out, dev)
+	}
+	if len(out) != len(filtered) {
+		klog.InfoS("pairer: node-aware filter applied", "hasIPv4", hasIPv4, "hasState", hasState, "hasIfName", hasIfName, "before", len(filtered), "after", len(out))
+	}
+	return out
+}
+
+func (p *Pairer) computeNodePresence(devices []SourceDevice) *NodePresence {
+	return &NodePresence{
+		HasIPv4:      hasAttrValue(devices, "dra.net/ipv4"),
+		HasState:     hasAttr(devices, "dra.net/state"),
+		HasIfName:    hasAttrValue(devices, "dra.net/ifName"),
+		HasIsSriovVf: hasAttr(devices, "dra.net/isSriovVf"),
+	}
+}
+
+func hasAttr(devices []SourceDevice, key string) bool {
+	for _, d := range devices {
+		if _, ok := d.Attributes[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAttrValue(devices []SourceDevice, key string) bool {
+	for _, d := range devices {
+		if attr, ok := d.Attributes[key]; ok {
+			if attr.StringValue != nil && *attr.StringValue != "" {
+				return true
+			}
+			if attr.IntValue != nil || attr.BoolValue != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func getAttributeStringOrEmpty(attrs map[string]resourceapi.DeviceAttribute, key string) string {
+	if v, ok := getAttributeString(attrs, key); ok {
+		return v
+	}
+	return ""
 }

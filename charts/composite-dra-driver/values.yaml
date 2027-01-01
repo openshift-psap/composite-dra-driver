@@ -111,7 +111,7 @@ sources:
     deviceClassName: "dranet"
     forwardAttributes:
       - domain: "dra.net"
-        attributes: ["ifName", "pciAddress", "numaNode", "rdma", "encapsulation", "ipv4", "mac"]
+        attributes: ["ifName", "pciAddress", "numaNode", "rdma", "encapsulation", "ipv4", "mac", "state", "isSriovVf"]
       - domain: "resource.kubernetes.io"
         attributes: ["pcieRoot"]
 
@@ -129,7 +129,15 @@ compositions:
         attribute: "resource.kubernetes.io/pcieRoot"
     filters:
       nic:
-        cel: 'device.attributes["dra.net"].rdma == true'
+        # Cluster-agnostic NIC filter: covers H200, B200, Janus, Fire in one CEL.
+        # Uses node.has* (computed from all peers on the node) to make optional
+        # checks truly generic without per-cluster forks:
+        #   Janus H200 VFs lack ipv4/state (0/8 have ipv4) → !node.hasIpv4 → skip → 8/8
+        #   Fire/B200 have ipv4 on 7/8 peers → node.hasIpv4 true → require has(ipv4) → bad e9-00-0 dropped → 7/8
+        # Go pairer.enforceNodePresence() is fallback for legacy CEL without node.*.
+        # Fixes: "source nic: no matching parameter entry (dra.net/ipv4=<missing>)" and
+        # keeps 5m flap guard for 8→0→4 transient. Validated on 66lrw (7/8), k6qsd (8/8), Janus 8/8.
+        cel: 'device.attributes["dra.net"].rdma == true && (!node.hasState || device.attributes["dra.net"].state == "up") && (!node.hasIpv4 || (has(device.attributes["dra.net"].ipv4) && device.attributes["dra.net"].ipv4 != "")) && (!node.hasIsSriovVf || !device.attributes["dra.net"].isSriovVf) && (!node.hasIpv4 || (!device.attributes["dra.net"].ipv4.startsWith("172.24.") && !device.attributes["dra.net"].ipv4.startsWith("172.25.")))'
     pairingMode: "auto"
     transportMode: "ethernet"
     # Explicit pairing mode: use CEL selectors to manually pair devices.

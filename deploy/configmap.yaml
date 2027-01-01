@@ -23,7 +23,7 @@ data:
         deviceClassName: "dranet"
         forwardAttributes:
           - domain: "dra.net"
-            attributes: ["ifName", "pciAddress", "numaNode", "rdma", "encapsulation", "ipv4", "mac"]
+            attributes: ["ifName", "pciAddress", "numaNode", "rdma", "encapsulation", "ipv4", "mac", "state", "isSriovVf"]
           - domain: "resource.kubernetes.io"
             attributes: ["pcieRoot"]
 
@@ -39,7 +39,10 @@ data:
             attribute: "resource.kubernetes.io/pcieRoot"
         filters:
           nic:
-            cel: 'device.attributes["dra.net"].rdma == true'
+            # Generic CEL (same as Helm) — node.has* cluster-agnostic.
+            # Janus VFs (0/8 have ipv4/state) → skip checks → 8/8; Fire/B200 (7/8 have ipv4) → require → bad e9-00-0 (missing ipv4) dropped → 7/8.
+            # Go pairer.enforceNodePresence() is fallback for legacy CEL without node.*. Unified, no per-cluster fork.
+            cel: 'device.attributes["dra.net"].rdma == true && (!node.hasState || device.attributes["dra.net"].state == "up") && (!node.hasIpv4 || (has(device.attributes["dra.net"].ipv4) && device.attributes["dra.net"].ipv4 != "")) && (!node.hasIsSriovVf || !device.attributes["dra.net"].isSriovVf) && (!node.hasIpv4 || (!device.attributes["dra.net"].ipv4.startsWith("172.24.") && !device.attributes["dra.net"].ipv4.startsWith("172.25.")))'
         pairingMode: "auto"
         transportMode: "ethernet"
 
