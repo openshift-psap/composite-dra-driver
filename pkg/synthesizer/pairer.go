@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/klog/v2"
@@ -17,12 +18,12 @@ import (
 
 // SourceDevice is a device from an underlying driver's ResourceSlice.
 type SourceDevice struct {
-	SourceName string
-	Driver     string
-	Pool       string
-	DeviceName string
+	SourceName      string
+	Driver          string
+	Pool            string
+	DeviceName      string
 	DeviceClassName string
-	Attributes map[string]resourceapi.DeviceAttribute
+	Attributes      map[string]resourceapi.DeviceAttribute
 }
 
 // CompositeDevice is a generated composite device ready for publishing.
@@ -34,10 +35,14 @@ type CompositeDevice struct {
 
 // Pairer computes valid device groupings from source devices according to composition rules.
 type Pairer struct {
-	sources      map[string]*config.SourceConfig
-	compositions []config.CompositionConfig
-	celFilter    *CELFilter
-	nodeLabels   map[string]string
+	sources       map[string]*config.SourceConfig
+	compositions  []config.CompositionConfig
+	celFilter     *CELFilter
+	nodeLabels    map[string]string
+	lastFiltered  map[string][]SourceDevice
+	lastPassLen   map[string]int
+	lastPublish   time.Time
+	lastPublished map[string]int
 }
 
 func NewPairer(sources []config.SourceConfig, compositions []config.CompositionConfig, nodeLabels map[string]string) *Pairer {
@@ -50,10 +55,13 @@ func NewPairer(sources []config.SourceConfig, compositions []config.CompositionC
 		klog.ErrorS(err, "pairer: CEL filter init failed, filters disabled")
 	}
 	return &Pairer{
-		sources:      srcMap,
-		compositions: compositions,
-		celFilter:    celFilter,
-		nodeLabels:   nodeLabels,
+		sources:       srcMap,
+		compositions:  compositions,
+		celFilter:     celFilter,
+		nodeLabels:    nodeLabels,
+		lastFiltered:  make(map[string][]SourceDevice),
+		lastPassLen:   make(map[string]int),
+		lastPublished: make(map[string]int),
 	}
 }
 
@@ -338,12 +346,12 @@ func (p *Pairer) buildCompositeDevice(comp config.CompositionConfig, combo map[s
 			nameParts = append(nameParts, sanitizeName(dev.DeviceName))
 
 			members = append(members, store.DeviceMember{
-				SourceName:     src.Name,
-				Driver:         src.Driver,
-				Pool:           dev.Pool,
-				Device:         dev.DeviceName,
+				SourceName:      src.Name,
+				Driver:          src.Driver,
+				Pool:            dev.Pool,
+				Device:          dev.DeviceName,
 				DeviceClassName: src.DeviceClassName,
-				Attributes:     dev.Attributes,
+				Attributes:      dev.Attributes,
 			})
 		}
 	}
@@ -438,5 +446,22 @@ func (p *Pairer) applyFilter(devices []SourceDevice, f config.FilterConfig) []So
 		}
 	}
 	klog.V(2).InfoS("pairer: CEL filter applied", "expression", f.CEL, "passed", len(filtered), "total", len(devices))
+
+	// Stability guard: if filter transiently yields 0 but we previously had
+	// devices and source still has same total, keep last good set for 5m.
+	// Janus H200 VFs lack dra.net/state,ipv4 and flap 8→0→4; Fire B200
+	// transient ipv4 missing should still be filtered at prepare time.
+	if len(filtered) == 0 && len(devices) > 0 {
+		if last, ok := p.lastFiltered[f.CEL]; ok && len(last) > 0 && time.Since(p.lastPublish) < 5*time.Minute {
+			klog.InfoS("pairer: flap guard keeping last good", "cel", f.CEL, "last", len(last), "total", len(devices))
+			return last
+		}
+	}
+	// remember for next flap check
+	p.lastFiltered[f.CEL] = filtered
+	p.lastPassLen[f.CEL] = len(filtered)
+	if len(filtered) > 0 {
+		p.lastPublish = time.Now()
+	}
 	return filtered
 }

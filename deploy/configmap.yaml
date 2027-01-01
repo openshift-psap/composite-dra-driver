@@ -39,7 +39,7 @@ data:
             attribute: "resource.kubernetes.io/pcieRoot"
         filters:
           nic:
-            cel: 'device.attributes["dra.net"].rdma == true'
+            cel: 'device.attributes["dra.net"].rdma == true && (!has(device.attributes["dra.net"].state) || device.attributes["dra.net"].state == "up")'
         pairingMode: "auto"
         transportMode: "ethernet"
 
