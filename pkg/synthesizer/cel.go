@@ -25,6 +25,7 @@ type CELFilter struct {
 func NewCELFilter() (*CELFilter, error) {
 	env, err := cel.NewEnv(
 		cel.Variable("device", cel.MapType(cel.StringType, cel.DynType)),
+		cel.Variable("node", cel.MapType(cel.StringType, cel.DynType)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create CEL env: %w", err)
@@ -33,6 +34,65 @@ func NewCELFilter() (*CELFilter, error) {
 		cache: make(map[string]cel.Program),
 		env:   env,
 	}, nil
+}
+
+// MatchWithNode evaluates CEL with both device and node presence.
+// nodePresence is a map like {"hasIpv4": true, "hasIsSriovVf": true}.
+func (f *CELFilter) MatchWithNode(expression string, attrs map[string]resourceapi.DeviceAttribute, nodePresence map[string]interface{}) bool {
+	prog, err := f.getProgram(expression)
+	if err != nil {
+		klog.V(2).InfoS("cel: compile failed", "expression", expression, "err", err)
+		return false
+	}
+	deviceMap := buildDeviceMap(attrs)
+	nodeMap := nodePresence
+	if nodeMap == nil {
+		nodeMap = map[string]interface{}{}
+	}
+	out, _, err := prog.Eval(map[string]interface{}{
+		"device": deviceMap,
+		"node":   nodeMap,
+	})
+	if err != nil {
+		klog.V(4).InfoS("cel: eval failed", "expression", expression, "err", err)
+		return false
+	}
+	if out.Type() == types.BoolType {
+		return out.Value().(bool)
+	}
+	return false
+}
+
+// ComputeNodePresence derives node-level presence from all source devices on the node.
+// Only RDMA devices are considered for presence (ovn-k8s-mp0 has ipv4 but rdma==false
+// and must not poison hasIpv4). Similarly hasState/hasIsSriovVf only consider RDMA.
+// Fire has 10.0.0.4/16 real NICs with ipv4; Janus VFs have no ipv4/state.
+func ComputeNodePresence(devicesBySource map[string][]SourceDevice) map[string]interface{} {
+	hasIpv4 := false
+	hasIsSriovVf := false
+	hasState := false
+	for _, devs := range devicesBySource {
+		for _, d := range devs {
+			// Only RDMA devices contribute to node presence
+			if rdma, ok := d.Attributes["dra.net/rdma"]; !ok || rdma.BoolValue == nil || !*rdma.BoolValue {
+				continue
+			}
+			if v, ok := d.Attributes["dra.net/ipv4"]; ok && v.StringValue != nil && *v.StringValue != "" {
+				hasIpv4 = true
+			}
+			if v, ok := d.Attributes["dra.net/isSriovVf"]; ok && v.BoolValue != nil && *v.BoolValue {
+				hasIsSriovVf = true
+			}
+			if _, ok := d.Attributes["dra.net/state"]; ok {
+				hasState = true
+			}
+		}
+	}
+	return map[string]interface{}{
+		"hasIpv4":      hasIpv4,
+		"hasIsSriovVf": hasIsSriovVf,
+		"hasState":     hasState,
+	}
 }
 
 // Match evaluates a CEL expression against device attributes.
